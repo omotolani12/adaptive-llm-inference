@@ -1,0 +1,17 @@
+services:
+  controller:
+    build:
+      context: ..
+      dockerfile: serving/Dockerfile.controller
+    ports:
+      - "8000:8000"
+    environment:
+      - MOCK_MODE=1
+      - ROUTER_POLICY=bandit
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    volumes:
+      - ../telemetry/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"

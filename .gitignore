@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+experiments/results/*.jsonl
+experiments/results/*.png
+*.egg-info/
+dist/
+.env

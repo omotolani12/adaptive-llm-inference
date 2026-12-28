@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adaptive-llm-inference"
+version = "0.1.0"
+description = "Adaptive LLM inference controller, contextual-bandit router, and serving benchmark harness."
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.111.0",
+    "uvicorn[standard]>=0.30.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.7.0",
+    "numpy>=1.26.0",
+    "prometheus-client>=0.20.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.23.0",
+]
+viz = [
+    "matplotlib>=3.8.0",
+    "pandas>=2.2.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["controller*", "serving*", "workload*", "experiments*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
