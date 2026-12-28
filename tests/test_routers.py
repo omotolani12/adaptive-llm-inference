@@ -109,3 +109,27 @@ def test_heuristic_router_keeps_repeated_hard_prompt_on_large_tier() -> None:
     assert d1.backend_name == "ollama_7b_default"
     assert d2.backend_name == "ollama_7b_default"
     assert d2.reason == "prefix_cache_hit"
+
+
+def test_residency_aware_routing_avoids_cold_swap_for_short_prompt() -> None:
+    from serving.http_backend import OLLAMA_BACKENDS
+
+    tracker = PrefixCacheTracker()
+    heur = HeuristicAdaptiveRouter(OLLAMA_BACKENDS)
+    short_req = ChatCompletionRequest(
+        messages=[ChatMessage(role="user", content="Classify sentiment: great earnings.")],
+        max_tokens=32,
+        metadata={"complexity": 0.2},
+    )
+    feats = extract_features(short_req, tracker)
+    # Without residency info -> offloads to 3B
+    assert heur.select(feats).backend_name == "ollama_3b_fast"
+    # With 7B already loaded and 3B cold -> keeps warm on 7B
+    d_warm = heur.select(feats, loaded_backends={"ollama_7b_default"})
+    assert d_warm.backend_name == "ollama_7b_default"
+    assert d_warm.reason == "residency_keep_warm"
+
+    # LinUCB with switching_penalty prefers loaded model on cold start
+    bandit = LinUCBRouter(OLLAMA_BACKENDS, alpha=0.6, switching_penalty=0.25)
+    d_bandit = bandit.select(feats, loaded_backends={"ollama_7b_default"})
+    assert d_bandit.backend_name == "ollama_7b_default"

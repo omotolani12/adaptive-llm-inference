@@ -37,6 +37,7 @@ class BaseRouter(ABC):
         self,
         features: RequestFeatures,
         backend_kv_util: dict[str, float] | None = None,
+        loaded_backends: set[str] | None = None,
     ) -> RoutingDecision:
         raise NotImplementedError
 
@@ -70,6 +71,7 @@ class StaticRouter(BaseRouter):
         self,
         features: RequestFeatures,
         backend_kv_util: dict[str, float] | None = None,
+        loaded_backends: set[str] | None = None,
     ) -> RoutingDecision:
         return RoutingDecision(
             backend_name=self.default_backend,
@@ -88,6 +90,7 @@ class HeuristicAdaptiveRouter(BaseRouter):
         self,
         features: RequestFeatures,
         backend_kv_util: dict[str, float] | None = None,
+        loaded_backends: set[str] | None = None,
     ) -> RoutingDecision:
         kv_util = backend_kv_util or {}
         small_backends = [b.name for b in self.backends.values() if b.tier == "small"]
@@ -107,19 +110,35 @@ class HeuristicAdaptiveRouter(BaseRouter):
             self.backend_names[0],
         )
 
-        # 1. Simple tasks or severe KV-cache saturation -> offload to small fast model.
+        # 1. Simple tasks or severe KV-cache saturation -> offload to small fast model,
+        # unless residency info shows the large model is already warm and the small model
+        # is cold (avoiding a multi-second model swap for short requests).
         large_pressure = kv_util.get(default_large, 0.0)
         if small_backends and (
             features.complexity_score < 0.45
             or (large_pressure > 0.80 and features.complexity_score < 0.70)
         ):
+            small_name = small_backends[0]
+            if (
+                loaded_backends is not None
+                and large_pressure <= 0.80
+                and default_large in loaded_backends
+                and small_name not in loaded_backends
+                and features.max_output_tokens <= 128
+            ):
+                return RoutingDecision(
+                    backend_name=default_large,
+                    policy=self.policy_name,
+                    reason="residency_keep_warm",
+                    features=features,
+                )
             reason = (
                 "kv_pressure_offload"
                 if large_pressure > 0.80
                 else "low_complexity_small_tier"
             )
             return RoutingDecision(
-                backend_name=small_backends[0],
+                backend_name=small_name,
                 policy=self.policy_name,
                 reason=reason,
                 features=features,
@@ -171,10 +190,12 @@ class LinUCBRouter(BaseRouter):
         context_dim: int = 8,
         alpha: float = 0.6,
         ridge: float = 1.0,
+        switching_penalty: float = 0.0,
     ) -> None:
         super().__init__(backends)
         self.context_dim = context_dim
         self.alpha = alpha
+        self.switching_penalty = switching_penalty
         self._A = {
             name: ridge * np.eye(context_dim, dtype=np.float64)
             for name in self.backend_names
@@ -189,6 +210,7 @@ class LinUCBRouter(BaseRouter):
         self,
         features: RequestFeatures,
         backend_kv_util: dict[str, float] | None = None,
+        loaded_backends: set[str] | None = None,
     ) -> RoutingDecision:
         x = np.asarray(features.to_context_vector(), dtype=np.float64).reshape(-1, 1)
         best_name = self.backend_names[0]
@@ -199,7 +221,12 @@ class LinUCBRouter(BaseRouter):
             theta = A_inv @ self._b[name]
             mean = float((theta.T @ x).item())
             uncertainty = float(np.sqrt((x.T @ A_inv @ x).item()))
-            ucb = mean + self.alpha * uncertainty
+            swap_pen = (
+                self.switching_penalty
+                if (loaded_backends and name not in loaded_backends)
+                else 0.0
+            )
+            ucb = mean + self.alpha * uncertainty - swap_pen
             if ucb > best_ucb:
                 best_ucb = ucb
                 best_name = name

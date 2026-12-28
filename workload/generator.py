@@ -184,6 +184,7 @@ async def run_http_benchmark(
     router: BaseRouter,
     workload: list[WorkloadSpec],
     concurrency: int = 2,
+    residency_aware: bool = False,
 ) -> list[TelemetryRecord]:
     """Run a live end-to-end benchmark against real Ollama, vLLM, or SGLang HTTP servers."""
     cluster = HTTPInferenceCluster(list(router.backends.values()))
@@ -196,7 +197,10 @@ async def run_http_benchmark(
                 spec.request, prefix_tracker, active_concurrency=concurrency
             )
             kv_util = await cluster.get_kv_cache_util()
-            decision = router.select(features, backend_kv_util=kv_util)
+            loaded = await cluster.get_loaded_models() if residency_aware else None
+            decision = router.select(
+                features, backend_kv_util=kv_util, loaded_backends=loaded
+            )
             gen = await cluster.generate(
                 decision.backend_name,
                 spec.request,

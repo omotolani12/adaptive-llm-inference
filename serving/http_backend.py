@@ -202,6 +202,40 @@ class HTTPInferenceCluster:
     def _fallback_kv_util(self, name: str) -> float:
         return round(min(0.98, 0.10 + self._inflight[name] * 0.045), 3)
 
+    async def get_loaded_models(self) -> set[str]:
+        """Return backend names whose models are currently resident in memory.
+
+        Queries Ollama /api/ps for ollama backends; assumes dedicated vLLM/SGLang
+        servers keep their single configured model resident.
+        """
+        loaded: set[str] = set()
+        ollama_urls: dict[str, list[tuple[str, str]]] = {}
+        for name, profile in self.backends.items():
+            if profile.engine == "ollama":
+                root = profile.base_url.rstrip("/")
+                if root.endswith("/v1"):
+                    root = root[:-3]
+                ollama_urls.setdefault(root, []).append((name, profile.model_id))
+            else:
+                loaded.add(name)
+
+        if ollama_urls:
+            async with httpx.AsyncClient(timeout=self.kv_scrape_timeout_s) as client:
+                for root, entries in ollama_urls.items():
+                    try:
+                        resp = await client.get(f"{root}/api/ps")
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            active_models = {
+                                str(m.get("name", "")) for m in (data.get("models") or [])
+                            }
+                            for name, model_id in entries:
+                                if model_id in active_models or f"{model_id}:latest" in active_models:
+                                    loaded.add(name)
+                    except (httpx.HTTPError, ValueError):
+                        pass
+        return loaded
+
     async def get_kv_cache_util(self) -> dict[str, float]:
         """Scrape live KV-cache usage from vLLM/SGLang /metrics, with local fallback for Ollama."""
         results: dict[str, float] = {}
