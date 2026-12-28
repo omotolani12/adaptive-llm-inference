@@ -94,6 +94,11 @@ class HeuristicAdaptiveRouter(BaseRouter):
         prefix_backends = [
             b.name for b in self.backends.values() if b.supports_prefix_cache
         ]
+        large_prefix_backends = [
+            b.name
+            for b in self.backends.values()
+            if b.supports_prefix_cache and b.tier == "large"
+        ]
         spec_backends = [
             b.name for b in self.backends.values() if b.supports_speculative
         ]
@@ -120,10 +125,15 @@ class HeuristicAdaptiveRouter(BaseRouter):
                 features=features,
             )
 
-        # 2. Repeated context / shared prefix -> prefix-cached engine (SGLang / vLLM prefix).
+        # 2. Repeated context / shared prefix -> prefix-cached engine.
+        # Rule 1 already offloaded low-complexity prompts, so prefer a large-tier
+        # prefix-cached backend to avoid downgrading repeated hard prompts to small tier.
         if features.prefix_cache_hit and prefix_backends:
+            chosen_prefix = (
+                large_prefix_backends[0] if large_prefix_backends else prefix_backends[0]
+            )
             return RoutingDecision(
-                backend_name=prefix_backends[0],
+                backend_name=chosen_prefix,
                 policy=self.policy_name,
                 reason="prefix_cache_hit",
                 features=features,

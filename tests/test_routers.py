@@ -92,3 +92,20 @@ def test_fastapi_chat_completions_and_health() -> None:
     body = r_chat.json()
     assert "routing" in body
     assert body["routing"]["backend"] in {b.name for b in DEFAULT_BACKENDS}
+
+
+def test_heuristic_router_keeps_repeated_hard_prompt_on_large_tier() -> None:
+    from serving.http_backend import OLLAMA_BACKENDS
+
+    tracker = PrefixCacheTracker()
+    router = HeuristicAdaptiveRouter(OLLAMA_BACKENDS)
+    hard_req = ChatCompletionRequest(
+        messages=[ChatMessage(role="user", content="Compare prefill and decode bottlenecks step by step.")],
+        max_tokens=120,
+        metadata={"complexity": 0.9},
+    )
+    d1 = router.select(extract_features(hard_req, tracker))
+    d2 = router.select(extract_features(hard_req, tracker))
+    assert d1.backend_name == "ollama_7b_default"
+    assert d2.backend_name == "ollama_7b_default"
+    assert d2.reason == "prefix_cache_hit"

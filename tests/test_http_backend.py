@@ -99,3 +99,61 @@ async def test_http_streaming_and_best_of_n_with_mock_transport(monkeypatch) -> 
     assert bon.num_samples == 2
     assert bon.winner.content == "Step 1: Positive sentiment."
     assert bon.total_cost_usd == pytest.approx(gen.cost_usd * 2, rel=1e-3)
+
+
+def test_score_response_quality_uses_ground_truth_and_penalizes_wrong_answers() -> None:
+    tracker = PrefixCacheTracker()
+    req = ChatCompletionRequest(
+        messages=[ChatMessage(role="user", content="Classify sentiment: Revenue jumped 28%.")],
+        max_tokens=32,
+        metadata={
+            "complexity": 0.2,
+            "expected_answer": "positive",
+            "forbidden_keywords": ["negative"],
+        },
+    )
+    features = extract_features(req, tracker)
+    correct_score = score_response_quality("Positive", req, features)
+    wrong_score = score_response_quality(
+        "Step 1: Analyze revenue.\nStep 2: Sentiment is negative.",
+        req,
+        features,
+    )
+    assert correct_score >= 0.90
+    assert wrong_score <= 0.20
+
+
+@pytest.mark.asyncio
+async def test_http_generate_logs_scraped_kv_cache_util(monkeypatch) -> None:
+    from serving.mock_backend import DEFAULT_BACKENDS
+
+    sse_body = (
+        f"data: {json.dumps({'choices': [{'delta': {'content': 'Positive'}}]})}\n\n"
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/metrics"):
+            return httpx.Response(200, text="vllm:gpu_cache_usage_perc 0.731\n")
+        return httpx.Response(200, content=sse_body, headers={"content-type": "text/event-stream"})
+
+    transport = httpx.MockTransport(handler)
+    orig_client = httpx.AsyncClient
+
+    def patched_client(*args, **kwargs):
+        kwargs["transport"] = transport
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr("serving.http_backend.httpx.AsyncClient", patched_client)
+
+    cluster = HTTPInferenceCluster([DEFAULT_BACKENDS[0]])
+    kv = await cluster.get_kv_cache_util()
+    assert kv["vllm_7b_default"] == pytest.approx(0.731)
+
+    tracker = PrefixCacheTracker()
+    req = ChatCompletionRequest(
+        messages=[ChatMessage(role="user", content="Say positive.")],
+        max_tokens=16,
+    )
+    gen = await cluster.generate("vllm_7b_default", req, extract_features(req, tracker))
+    assert gen.kv_cache_util == pytest.approx(0.731)

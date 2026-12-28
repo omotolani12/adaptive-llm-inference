@@ -28,8 +28,27 @@ class WorkloadSpec:
     request: ChatCompletionRequest
 
 
+SENTIMENT_SAMPLES: tuple[tuple[str, str, list[str]], ...] = (
+    (
+        "Quarterly revenue jumped 28% and operating margins hit a record high.",
+        "positive",
+        ["negative"],
+    ),
+    (
+        "The company cut full-year guidance after a sharp drop in customer orders.",
+        "negative",
+        ["positive"],
+    ),
+    (
+        "The board announced the annual shareholder meeting date with no policy changes.",
+        "neutral",
+        ["positive", "negative"],
+    ),
+)
+
+
 def build_workload(num_requests: int, seed: int = 7) -> list[WorkloadSpec]:
-    """Generate a balanced mix of 4 realistic LLM inference workload shapes."""
+    """Generate a balanced mix of 4 realistic LLM inference workload shapes with verifiable ground truth."""
     rng = random.Random(seed)
     profiles = ["prefill_heavy", "decode_heavy", "shared_prefix", "simple_fast"]
     specs: list[WorkloadSpec] = []
@@ -37,14 +56,27 @@ def build_workload(num_requests: int, seed: int = 7) -> list[WorkloadSpec]:
     for i in range(num_requests):
         profile = profiles[i % len(profiles)]
         if profile == "prefill_heavy":
-            long_context = f"Event batch #{i}: " + ("tick=104.25 vol=1200 spread=0.02 " * 260)
+            anomaly_tick = f"{900 + (i % 90)}.50"
+            long_context = (
+                f"Event batch #{i}: "
+                + ("tick=104.25 vol=1200 spread=0.02 " * 130)
+                + f"ANOMALY tick={anomaly_tick} vol=98000 spread=4.50 "
+                + ("tick=104.25 vol=1200 spread=0.02 " * 130)
+            )
             req = ChatCompletionRequest(
                 messages=[
-                    ChatMessage(role="system", content="Summarize anomalies concisely."),
+                    ChatMessage(
+                        role="system",
+                        content="Find the single ANOMALY entry and report its exact tick price and spread concisely.",
+                    ),
                     ChatMessage(role="user", content=f"Analyze this event batch: {long_context}"),
                 ],
                 max_tokens=128,
-                metadata={"complexity": round(rng.uniform(0.65, 0.85), 2)},
+                metadata={
+                    "complexity": round(rng.uniform(0.65, 0.85), 2),
+                    "expected_answer": anomaly_tick,
+                    "expected_keywords": [anomaly_tick, "4.50"],
+                },
             )
         elif profile == "decode_heavy":
             req = ChatCompletionRequest(
@@ -59,7 +91,10 @@ def build_workload(num_requests: int, seed: int = 7) -> list[WorkloadSpec]:
                     ),
                 ],
                 max_tokens=768,
-                metadata={"complexity": round(rng.uniform(0.75, 0.95), 2)},
+                metadata={
+                    "complexity": round(rng.uniform(0.75, 0.95), 2),
+                    "expected_keywords": ["almgren", "vwap", "volatility", "impact"],
+                },
             )
         elif profile == "shared_prefix":
             req = ChatCompletionRequest(
@@ -67,19 +102,33 @@ def build_workload(num_requests: int, seed: int = 7) -> list[WorkloadSpec]:
                     ChatMessage(role="system", content=SHARED_MARKET_CONTEXT),
                     ChatMessage(
                         role="user",
-                        content=f"Compare liquidity risk for asset #{i % 10} over the next 15m.",
+                        content=f"Compare liquidity risk and spread impact for asset #{i % 10} over the next 15m.",
                     ),
                 ],
                 max_tokens=200,
-                metadata={"complexity": round(rng.uniform(0.55, 0.75), 2)},
+                metadata={
+                    "complexity": round(rng.uniform(0.55, 0.75), 2),
+                    "expected_keywords": ["liquidity", "spread", "risk"],
+                },
             )
         else:
+            headline, label, forbidden = SENTIMENT_SAMPLES[i % len(SENTIMENT_SAMPLES)]
             req = ChatCompletionRequest(
                 messages=[
-                    ChatMessage(role="user", content=f"Classify sentiment (pos/neg/neu) for headline #{i}."),
+                    ChatMessage(
+                        role="user",
+                        content=(
+                            "Classify the sentiment as exactly one word (positive, negative, or neutral): "
+                            f"{headline}"
+                        ),
+                    ),
                 ],
                 max_tokens=64,
-                metadata={"complexity": round(rng.uniform(0.15, 0.35), 2)},
+                metadata={
+                    "complexity": round(rng.uniform(0.15, 0.35), 2),
+                    "expected_answer": label,
+                    "forbidden_keywords": forbidden,
+                },
             )
         specs.append(WorkloadSpec(profile=profile, request=req))
     return specs
@@ -148,7 +197,12 @@ async def run_http_benchmark(
             )
             kv_util = await cluster.get_kv_cache_util()
             decision = router.select(features, backend_kv_util=kv_util)
-            gen = await cluster.generate(decision.backend_name, spec.request, features)
+            gen = await cluster.generate(
+                decision.backend_name,
+                spec.request,
+                features,
+                observed_kv_util=kv_util.get(decision.backend_name),
+            )
             router.update(
                 backend_name=decision.backend_name,
                 context_vector=features.to_context_vector(),

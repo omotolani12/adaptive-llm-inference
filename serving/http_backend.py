@@ -70,40 +70,99 @@ def parse_kv_cache_metric(metrics_text: str) -> float | None:
     return None
 
 
+def _matches_expected(text_lower: str, target: str) -> bool:
+    needle = target.strip().lower()
+    if not needle:
+        return False
+    if needle.isalnum():
+        return bool(re.search(rf"\b{re.escape(needle)}\b", text_lower))
+    return needle in text_lower
+
+
 def score_response_quality(
     content: str,
     request: ChatCompletionRequest,
     features: RequestFeatures,
 ) -> float:
-    """Lightweight deterministic verifier score [0, 1] for real LLM outputs.
+    """Deterministic quality scorer [0, 1] for real LLM outputs.
 
-    Replace or augment with an LLM-as-a-judge or task-specific grader via POST /feedback.
+    When `request.metadata` provides verifiable ground truth (`expected_answer`,
+    `expected_keywords`, and/or `forbidden_keywords`), scores factual correctness
+    directly. Otherwise falls back to a conservative structure/relevance heuristic
+    capped at 0.85 (use POST /feedback or an external judge for open-ended grading).
     """
     text = content.strip()
     if not text:
         return 0.05
 
+    lower = text.lower()
+    refusal_penalty = 0.15 if lower.startswith(("i cannot", "i'm sorry, i cannot")) else 0.0
+    meta = request.metadata or {}
+
+    raw_expected = meta.get("expected_answer")
+    expected_answers: list[str] = []
+    if isinstance(raw_expected, str) and raw_expected.strip():
+        expected_answers = [raw_expected.strip()]
+    elif isinstance(raw_expected, list):
+        expected_answers = [str(x).strip() for x in raw_expected if str(x).strip()]
+
+    raw_keywords = meta.get("expected_keywords")
+    expected_keywords: list[str] = (
+        [str(x).strip() for x in raw_keywords if str(x).strip()]
+        if isinstance(raw_keywords, list)
+        else []
+    )
+
+    raw_forbidden = meta.get("forbidden_keywords")
+    forbidden_keywords: list[str] = (
+        [str(x).strip() for x in raw_forbidden if str(x).strip()]
+        if isinstance(raw_forbidden, list)
+        else []
+    )
+
+    if expected_answers or expected_keywords:
+        answer_hit = (
+            any(_matches_expected(lower, ans) for ans in expected_answers)
+            if expected_answers
+            else False
+        )
+        kw_recall = (
+            sum(1 for kw in expected_keywords if _matches_expected(lower, kw))
+            / len(expected_keywords)
+            if expected_keywords
+            else 0.0
+        )
+        forbidden_hits = sum(
+            1 for kw in forbidden_keywords if _matches_expected(lower, kw)
+        )
+
+        if expected_answers and expected_keywords:
+            base = (0.70 if answer_hit else 0.15) + 0.28 * kw_recall
+        elif expected_answers:
+            base = 0.95 if answer_hit else 0.15
+        else:
+            base = 0.15 + 0.80 * kw_recall
+
+        score = base - 0.35 * forbidden_hits - refusal_penalty
+        return round(max(0.05, min(0.99, score)), 4)
+
+    # Unverified open-ended fallback heuristic (capped at 0.85 to avoid overstating confidence).
     tokens = estimate_tokens(text)
     target_min = 4 if features.complexity_score < 0.45 else 24
     length_score = min(1.0, tokens / max(target_min, 1))
 
-    # Reward structured reasoning (steps, bullets, numbers, equations) on complex prompts.
     has_structure = bool(re.search(r"(\n[-*•]|\n\d+\.|step\s*\d|=)", text, re.IGNORECASE))
     structure_bonus = 0.12 if (has_structure and features.complexity_score >= 0.45) else 0.0
 
-    # Reward lexical overlap with non-trivial prompt words.
     prompt_words = {
         w
         for w in re.findall(r"[a-zA-Z]{4,}", " ".join(m.content.lower() for m in request.messages))
     }
-    resp_words = set(re.findall(r"[a-zA-Z]{4,}", text.lower()))
+    resp_words = set(re.findall(r"[a-zA-Z]{4,}", lower))
     overlap = len(prompt_words & resp_words) / max(1, min(len(prompt_words), 12))
 
-    # Penalize obvious truncation or refusal stubs.
-    refusal_penalty = 0.15 if text.lower().startswith(("i cannot", "i'm sorry, i cannot")) else 0.0
-
-    score = 0.45 + 0.28 * length_score + 0.15 * min(1.0, overlap) + structure_bonus - refusal_penalty
-    return round(max(0.05, min(0.99, score)), 4)
+    score = 0.40 + 0.25 * length_score + 0.12 * min(1.0, overlap) + structure_bonus - refusal_penalty
+    return round(max(0.05, min(0.85, score)), 4)
 
 
 @dataclass
@@ -133,6 +192,7 @@ class HTTPInferenceCluster:
         self.timeout_s = timeout_s
         self.kv_scrape_timeout_s = kv_scrape_timeout_s
         self._inflight = {name: 0 for name in self.backends}
+        self._last_kv_util: dict[str, float] = {}
 
     def _headers(self) -> dict[str, str]:
         if self.api_key:
@@ -159,10 +219,13 @@ class HTTPInferenceCluster:
                     if resp.status_code == 200:
                         parsed = parse_kv_cache_metric(resp.text)
                         if parsed is not None:
-                            results[name] = round(parsed, 3)
+                            val = round(parsed, 3)
+                            self._last_kv_util[name] = val
+                            results[name] = val
                             continue
                 except httpx.HTTPError:
                     pass
+                self._last_kv_util.pop(name, None)
                 results[name] = self._fallback_kv_util(name)
         return results
 
@@ -172,6 +235,7 @@ class HTTPInferenceCluster:
         request: ChatCompletionRequest,
         features: RequestFeatures,
         temperature_override: float | None = None,
+        observed_kv_util: float | None = None,
     ) -> HTTPGeneration:
         profile = self.backends[backend_name]
         self._inflight[backend_name] += 1
@@ -251,7 +315,12 @@ class HTTPInferenceCluster:
             billed_tokens = features.prompt_tokens + output_tokens
             cost_usd = (billed_tokens / 1_000_000.0) * profile.cost_per_1m_tokens
             quality = score_response_quality(content, request, features)
-            kv_util = self._fallback_kv_util(backend_name)
+            if observed_kv_util is not None:
+                kv_util = round(observed_kv_util, 3)
+            elif backend_name in self._last_kv_util:
+                kv_util = self._last_kv_util[backend_name]
+            else:
+                kv_util = self._fallback_kv_util(backend_name)
 
             return HTTPGeneration(
                 content=content,

@@ -14,7 +14,7 @@ class ChatCompletionRequest(BaseModel):
     messages: list[ChatMessage]
     max_tokens: int = Field(default=256, ge=1, le=8192)
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
-    metadata: dict[str, str | float | int | bool] = Field(default_factory=dict)
+    metadata: dict[str, str | float | int | bool | list[str]] = Field(default_factory=dict)
 
 
 class BackendProfile(BaseModel):
