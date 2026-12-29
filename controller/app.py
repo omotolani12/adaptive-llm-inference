@@ -36,7 +36,11 @@ LATENCY_HIST = Histogram(
 )
 
 
-def build_router(policy: str, backends: list[BackendProfile]) -> BaseRouter:
+def build_router(
+    policy: str,
+    backends: list[BackendProfile],
+    switching_penalty: float = 0.0,
+) -> BaseRouter:
     if policy == "static":
         default_large = next(
             (b.name for b in backends if b.tier == "large"), backends[0].name
@@ -45,20 +49,26 @@ def build_router(policy: str, backends: list[BackendProfile]) -> BaseRouter:
     if policy == "heuristic":
         return HeuristicAdaptiveRouter(backends)
     if policy == "bandit":
-        return LinUCBRouter(backends)
+        return LinUCBRouter(backends, switching_penalty=switching_penalty)
     raise ValueError(f"Unsupported router policy: {policy}")
 
 
 MOCK_MODE = os.getenv("MOCK_MODE", "1") == "1"
 ROUTER_POLICY = os.getenv("ROUTER_POLICY", "bandit")
 BACKEND_PRESET = os.getenv("BACKEND_PRESET", "vllm")
+RESIDENCY_AWARE = os.getenv("RESIDENCY_AWARE", "1") == "1"
+SWITCHING_PENALTY = float(os.getenv("SWITCHING_PENALTY", "0.25"))
 ACTIVE_BACKENDS = get_backends(BACKEND_PRESET)
 
 app = FastAPI(title="Adaptive LLM Inference Controller", version="0.2.0")
 prefix_tracker = PrefixCacheTracker()
 mock_cluster = MockInferenceCluster(ACTIVE_BACKENDS)
 http_cluster = HTTPInferenceCluster(ACTIVE_BACKENDS)
-router: BaseRouter = build_router(ROUTER_POLICY, ACTIVE_BACKENDS)
+router: BaseRouter = build_router(
+    ROUTER_POLICY,
+    ACTIVE_BACKENDS,
+    switching_penalty=SWITCHING_PENALTY if (not MOCK_MODE and RESIDENCY_AWARE) else 0.0,
+)
 active_requests = 0
 route_counts: dict[str, int] = {b.name: 0 for b in ACTIVE_BACKENDS}
 
@@ -107,7 +117,16 @@ async def chat_completions(request: ChatCompletionRequest) -> dict[str, object]:
             if MOCK_MODE
             else await http_cluster.get_kv_cache_util()
         )
-        decision = router.select(features, backend_kv_util=kv_util)
+        loaded_backends = (
+            await http_cluster.get_loaded_models()
+            if (not MOCK_MODE and RESIDENCY_AWARE)
+            else None
+        )
+        decision = router.select(
+            features,
+            backend_kv_util=kv_util,
+            loaded_backends=loaded_backends,
+        )
         route_counts[decision.backend_name] = route_counts.get(decision.backend_name, 0) + 1
         REQUEST_COUNTER.labels(policy=decision.policy, backend=decision.backend_name).inc()
 

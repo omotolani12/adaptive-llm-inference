@@ -260,3 +260,104 @@ def save_records_jsonl(records: list[TelemetryRecord], path: Path) -> None:
     with path.open("w", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r.model_dump()) + "\n")
+
+
+HARD_REASONING_SAMPLES: tuple[tuple[str, list[str]], ...] = (
+    (
+        "3 stocks + 2 bonds = $470. 2 stocks + 5 bonds = $570. What is 1 stock + 1 bond? "
+        "Be concise (max 4 lines, no LaTeX) and end with 'Final: <number>'.",
+        ["final: 180", "final: $180"],
+    ),
+    (
+        "An urn has 4 red and 6 blue balls. Two balls are drawn without replacement. "
+        "What is the simplified fraction probability that both are red? "
+        "Be concise (max 3 lines, no LaTeX) and end with 'Final: a/b'.",
+        ["final: 2/15"],
+    ),
+    (
+        "1% of transactions are fraud. A detector flags 90% of fraud and 5% of legitimate transactions. "
+        "Out of 10,000 transactions, how many total transactions are flagged? "
+        "Be concise (max 4 lines, no LaTeX) and end with 'Final: <number>'.",
+        ["final: 585"],
+    ),
+    (
+        "Two fair 6-sided dice are rolled. What is the simplified fraction probability that the sum is at least 10? "
+        "Be concise (max 3 lines, no LaTeX) and end with 'Final: a/b'.",
+        ["final: 1/6"],
+    ),
+    (
+        "A SaaS product costs $240 to deliver and is sold at a 40% gross margin (profit is 40% of selling price). "
+        "What is the selling price? Be concise (max 3 lines, no LaTeX) and end with 'Final: <number>'.",
+        ["final: 400", "final: $400"],
+    ),
+    (
+        "A car drives 120 km at 60 km/h and returns the same 120 km at 40 km/h. "
+        "What is the exact average speed for the round trip in km/h? "
+        "Be concise (max 3 lines, no LaTeX) and end with 'Final: <number>'.",
+        ["final: 48"],
+    ),
+)
+
+
+def build_reasoning_gap_workload(
+    num_requests: int = 12,
+    seed: int = 7,
+    grouped: bool = True,
+) -> list[WorkloadSpec]:
+    """Mixed workload pairing easy classification with verifiable multi-step reasoning tasks."""
+    rng = random.Random(seed)
+    n_easy = num_requests // 2
+    n_hard = num_requests - n_easy
+
+    easy_specs: list[WorkloadSpec] = []
+    for i in range(n_easy):
+        sentence, label, forbidden = SENTIMENT_SAMPLES[i % len(SENTIMENT_SAMPLES)]
+        easy_specs.append(
+            WorkloadSpec(
+                profile="simple_fast",
+                request=ChatCompletionRequest(
+                    messages=[
+                        ChatMessage(
+                            role="user",
+                            content=(
+                                "Classify sentiment as strictly one word (positive, negative, or neutral): "
+                                f"'{sentence}'"
+                            ),
+                        )
+                    ],
+                    max_tokens=24,
+                    temperature=0.0,
+                    metadata={
+                        "complexity": 0.15,
+                        "expected_answer": label,
+                        "forbidden_keywords": forbidden,
+                    },
+                ),
+            )
+        )
+
+    hard_specs: list[WorkloadSpec] = []
+    for i in range(n_hard):
+        prompt, expected = HARD_REASONING_SAMPLES[i % len(HARD_REASONING_SAMPLES)]
+        hard_specs.append(
+            WorkloadSpec(
+                profile="hard_reasoning",
+                request=ChatCompletionRequest(
+                    messages=[ChatMessage(role="user", content=prompt)],
+                    max_tokens=260,
+                    temperature=0.0,
+                    metadata={
+                        "complexity": 0.85,
+                        "expected_answer": expected,
+                    },
+                ),
+            )
+        )
+
+    rng.shuffle(easy_specs)
+    rng.shuffle(hard_specs)
+    if grouped:
+        return easy_specs + hard_specs
+    mixed = easy_specs + hard_specs
+    rng.shuffle(mixed)
+    return mixed
