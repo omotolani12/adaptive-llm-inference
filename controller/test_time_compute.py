@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Callable, Literal
 
 from controller.schemas import ChatCompletionRequest, RequestFeatures
-from serving.http_backend import HTTPInferenceCluster
+from serving.http_backend import HTTPInferenceCluster, score_response_quality
 from serving.mock_backend import MockInferenceCluster
 
 SelectionStrategy = Literal["single", "majority_vote", "verifier_rerank"]
@@ -40,6 +40,7 @@ class BestOfNResult:
     strategy: SelectionStrategy
     wall_clock_latency_ms: float
     total_cost_usd: float
+    candidates: list[CandidateResponse] | None = None
 
 
 def allocate_compute_budget(
@@ -151,12 +152,27 @@ async def run_best_of_n_mock(
     )
 
 
+_GROUND_TRUTH_KEYS = ("expected_answer", "expected_keywords", "forbidden_keywords")
+
+
+def _strip_ground_truth(request: ChatCompletionRequest) -> ChatCompletionRequest:
+    """Remove answer-key metadata so candidate selection is strictly blind to ground truth."""
+    if not request.metadata or not any(k in request.metadata for k in _GROUND_TRUTH_KEYS):
+        return request
+    blind_meta = {k: v for k, v in request.metadata.items() if k not in _GROUND_TRUTH_KEYS}
+    return request.model_copy(update={"metadata": blind_meta})
+
+
 def extract_answer_key(content: str) -> str:
-    """Normalize a candidate's final answer line for real majority voting."""
+    """Extract normalized final answer for blind majority voting (self-consistency)."""
+    matches = re.findall(r"final\s*:\s*\$?([^\s,\n]+)", content, re.IGNORECASE)
+    if matches:
+        ans = matches[-1].lower().strip("*`.,;:()!")
+        return ans.replace(",", "")[:64]
     lines = [ln.strip() for ln in content.strip().splitlines() if ln.strip()]
     if not lines:
         return ""
-    last = re.sub(r"[^a-z0-9\.\-\s]", "", lines[-1].lower()).strip()
+    last = re.sub(r"[^a-z0-9\./\-\s]", "", lines[-1].lower()).strip()
     return last[:64]
 
 
@@ -167,13 +183,14 @@ async def run_best_of_n_http(
     features: RequestFeatures,
     budget: ComputeBudget,
 ) -> BestOfNResult:
-    """Run N parallel real streaming HTTP calls (Ollama/vLLM/SGLang) and pick the winner."""
+    """Run N parallel real streaming HTTP calls and pick the winner blind to ground truth."""
     sample_temp = max(request.temperature, 0.7) if budget.num_samples > 1 else request.temperature
+    blind_request = _strip_ground_truth(request)
 
     async def sample_one() -> CandidateResponse:
         gen = await cluster.generate(
             backend_name=backend_name,
-            request=request,
+            request=blind_request,
             features=features,
             temperature_override=sample_temp,
         )
@@ -193,6 +210,8 @@ async def run_best_of_n_http(
         await asyncio.gather(*(sample_one() for _ in range(budget.num_samples)))
     )
     winner = select_best_candidate(candidates, budget.strategy)
+    # Post-hoc evaluation: score the chosen winner against ground truth only AFTER selection.
+    winner.quality_score = score_response_quality(winner.content, request, features)
     wall_clock_ms = (time.perf_counter() - t0) * 1000.0
     total_cost_usd = sum(c.cost_usd for c in candidates)
 
@@ -202,4 +221,5 @@ async def run_best_of_n_http(
         strategy=budget.strategy,
         wall_clock_latency_ms=round(wall_clock_ms, 2),
         total_cost_usd=round(total_cost_usd, 6),
+        candidates=candidates,
     )

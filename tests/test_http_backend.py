@@ -51,7 +51,7 @@ def test_score_response_quality_prefers_structured_relevant_answer() -> None:
 
 
 def test_extract_answer_key_normalizes_final_line() -> None:
-    assert extract_answer_key("Reasoning...\nFinal: Positive!") == "final positive"
+    assert extract_answer_key("Reasoning...\nFinal: Positive!") == "positive"
 
 
 @pytest.mark.asyncio
@@ -157,3 +157,47 @@ async def test_http_generate_logs_scraped_kv_cache_util(monkeypatch) -> None:
     )
     gen = await cluster.generate("vllm_7b_default", req, extract_features(req, tracker))
     assert gen.kv_cache_util == pytest.approx(0.731)
+
+
+
+@pytest.mark.asyncio
+async def test_best_of_n_http_selection_is_blind_to_ground_truth(monkeypatch) -> None:
+    """Candidate selection must not see expected_answer; only post-hoc winner scoring uses it."""
+    replies = [
+        "Step 1: wrong math\nFinal: 999",
+        "Step 1: wrong math\nFinal: 999",
+        "Final: 180",
+    ]
+    call_idx = {"i": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        i = call_idx["i"]
+        call_idx["i"] += 1
+        text = replies[i % len(replies)]
+        payload = json.dumps({"choices": [{"delta": {"content": text}}]})
+        sse = f"data: {payload}\n\ndata: [DONE]\n\n".encode("utf-8")
+        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+    transport = httpx.MockTransport(handler)
+    orig_client = httpx.AsyncClient
+
+    def patched_client(*args, **kwargs):
+        kwargs["transport"] = transport
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr("serving.http_backend.httpx.AsyncClient", patched_client)
+
+    cluster = HTTPInferenceCluster(OLLAMA_BACKENDS)
+    req = ChatCompletionRequest(
+        messages=[ChatMessage(role="user", content="Solve for x. End with Final: <number>.")],
+        max_tokens=64,
+        temperature=0.0,
+        metadata={"complexity": 0.85, "expected_answer": "final: 180"},
+    )
+    features = extract_features(req, PrefixCacheTracker(), active_concurrency=1)
+    budget = ComputeBudget(num_samples=3, strategy="majority_vote", reason="test_blind")
+
+    result = await run_best_of_n_http(cluster, "ollama_3b_fast", req, features, budget)
+    assert result.winner.extracted_answer == "999"
+    assert result.winner.quality_score == 0.15
+    assert result.candidates is not None and len(result.candidates) == 3
